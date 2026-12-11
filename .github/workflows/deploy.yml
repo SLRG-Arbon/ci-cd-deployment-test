@@ -1,0 +1,102 @@
+name: Deploy to Azure
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, Push & Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Log in to Azure Container Registry
+        run: az acr login --name "${{ vars.AZURE_ACR_NAME }}"
+
+      - name: Build and push Docker image
+        id: build
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          IMAGE_SHA="${{ vars.AZURE_ACR_LOGIN_SERVER }}/ci-cd-antigravity:${GITHUB_SHA}"
+          IMAGE_LATEST="${{ vars.AZURE_ACR_LOGIN_SERVER }}/ci-cd-antigravity:latest"
+
+          docker build \
+            --build-arg BUILD_SHA="${SHORT_SHA}" \
+            --build-arg BUILD_TIME="${BUILD_TIME}" \
+            -t "${IMAGE_SHA}" \
+            -t "${IMAGE_LATEST}" \
+            .
+
+          docker push "${IMAGE_SHA}"
+          docker push "${IMAGE_LATEST}"
+
+          echo "image=${IMAGE_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Deploy revision to Azure Container Apps
+        run: |
+          az containerapp update \
+            --name "${{ vars.AZURE_CONTAINER_APP_NAME }}" \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --image "${{ steps.build.outputs.image }}"
+
+      - name: Post-deployment smoke test
+        id: verify
+        run: |
+          APP_FQDN="$(az containerapp show \
+            --name "${{ vars.AZURE_CONTAINER_APP_NAME }}" \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --query "properties.configuration.ingress.fqdn" \
+            -o tsv)"
+
+          TARGET_URL="${{ vars.APP_CUSTOM_URL }}"
+          if [ -z "${TARGET_URL}" ]; then
+            TARGET_URL="https://${APP_FQDN}"
+          fi
+
+          echo "Verifying ${TARGET_URL}..."
+          for i in $(seq 1 20); do
+            if curl -fsS "${TARGET_URL}/health" | grep -qx "ok"; then
+              BODY="$(curl -fsS "${TARGET_URL}/")"
+              if echo "${BODY}" | grep -q "${{ steps.build.outputs.short_sha }}"; then
+                echo "Verified live deployment (${{ steps.build.outputs.short_sha }}) at ${TARGET_URL}"
+                echo "url=${TARGET_URL}" >> "${GITHUB_OUTPUT}"
+                exit 0
+              fi
+            fi
+            sleep 3
+          done
+
+          echo "Deployment verification timed out for ${TARGET_URL}"
+          exit 1
+
+      - name: Write deployment summary
+        run: |
+          {
+            echo "### Deployment Complete"
+            echo ""
+            echo "- **URL**: ${{ steps.verify.outputs.url }}"
+            echo "- **Image**: \`${{ steps.build.outputs.image }}\`"
+            echo "- **Commit**: \`${{ steps.build.outputs.short_sha }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

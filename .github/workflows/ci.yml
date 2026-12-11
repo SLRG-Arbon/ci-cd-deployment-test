@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker build \
+            -t ci-cd-antigravity:ci \
+            --build-arg BUILD_SHA="${SHORT_SHA}" \
+            --build-arg BUILD_TIME="${BUILD_TIME}" \
+            .
+
+      - name: Smoke test container
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          docker run -d --name ci-smoke -p 8080:8080 ci-cd-antigravity:ci
+
+          for i in $(seq 1 15); do
+            if curl -fsS http://localhost:8080/health | grep -qx "ok"; then
+              echo "Health check passed!"
+              break
+            fi
+            if [ "$i" -eq 15 ]; then
+              echo "Health check failed!"
+              docker logs ci-smoke
+              exit 1
+            fi
+            sleep 1
+          done
+
+          BODY="$(curl -fsS http://localhost:8080/)"
+          echo "$BODY" | grep -q "Hello World!"
+          echo "$BODY" | grep -q "SLRG Arbon"
+          echo "$BODY" | grep -q "${SHORT_SHA}"
+          echo "Homepage smoke test passed!"
+
+      - name: Clean up container
+        if: always()
+        run: docker rm -f ci-smoke || true
+
+      - name: Validate Bicep template
+        run: az bicep build --file infra/main.bicep --outfile /tmp/main.json
